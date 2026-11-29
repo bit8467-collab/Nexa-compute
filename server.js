@@ -182,6 +182,26 @@ async function hash(pw, salt) {
   const buf = await crypto.subtle.digest("SHA-256", data);
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
+async function sendOtpEmail(env, options) {
+  const apiKey = String(env.RESEND_API_KEY || "").trim();
+  if (!apiKey) throw new Error("RESEND_API_KEY non configurata su Render.");
+  const text = "Ciao " + (options.username || "") + ",\n\n" + options.intro + "\n\n" + (options.details ? options.details + "\n\n" : "") + "Il tuo codice OTP Nexa Compute è: " + options.otp + "\n\nIl codice è valido per 15 minuti.\n\nNexa Compute";
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
+    body: JSON.stringify({ from: "Nexa Compute <otp@nexa-compute.com>", to: [options.email], subject: options.subject, text })
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    console.error("Resend OTP delivery failed:", response.status, detail.slice(0, 500));
+    throw new Error("Resend non ha accettato l’email OTP.");
+  }
+}
+function generateOtpCode() {
+  const bytes = new Uint32Array(1);
+  crypto.getRandomValues(bytes);
+  return String(bytes[0] % 1000000).padStart(6, "0");
+}
 
 async function sessionUser(request, env) {
   const h = (request.headers.get("x-session-token") || "").trim();
@@ -751,14 +771,27 @@ async function findRecoveryAccount(env, identifier) {
 }
 async function requestPasswordRecovery(request,env) {
   let body;try{body=await request.json();}catch{return bad("Inserisci il tuo account.");}
-  const identifier=recoveryIdentifier(body);if(!identifier)return bad("Inserisci un identificativo valido.");
-  const account=await findRecoveryAccount(env,identifier);if(!account?.recovery_email)return Response.json({ok:true});
-  const now=Date.now(),previous=await env.DB.prepare("SELECT email,status,otp_expires,updated_at FROM email_verifications WHERE user_id=?").bind(account.id).first();
-  if(previous?.email===account.recovery_email&&previous.status==="recovery_code_sent"&&Number(previous.otp_expires||0)>now)return Response.json({ok:true});
-  if(previous?.email===account.recovery_email&&previous.status==="recovery_pending"&&now-Number(previous.updated_at||0)<60000)return Response.json({ok:true});
+  const identifier=recoveryIdentifier(body);
+  if(!identifier) return bad("Inserisci un identificativo valido.");
+  const account=await findRecoveryAccount(env,identifier);
+  if(!account?.recovery_email) return Response.json({ok:true});
+  const now=Date.now();
+  const previous=await env.DB.prepare("SELECT email,status,otp_expires,updated_at FROM email_verifications WHERE user_id=?").bind(account.id).first();
+  if(previous?.email===account.recovery_email&&previous.status==="recovery_code_sent"&&Number(previous.otp_expires||0)>now) return Response.json({ok:true});
+  if(previous?.email===account.recovery_email&&previous.status==="recovery_pending"&&now-Number(previous.updated_at||0)<60000) return Response.json({ok:true});
   await env.DB.prepare("INSERT INTO email_verifications (user_id,email,status,created_at,updated_at,otp_hash,otp_expires,attempts) VALUES (?,?, 'recovery_pending',?,?,NULL,NULL,0) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,status='recovery_pending',created_at=excluded.created_at,updated_at=excluded.updated_at,otp_hash=NULL,otp_expires=NULL,attempts=0").bind(account.id,account.recovery_email,now,now).run();
+  const otp=generateOtpCode(),otpHash=await hash(otp,String(account.id)+":"+account.recovery_email);
+  await env.DB.prepare("UPDATE email_verifications SET status='recovery_code_sent',otp_hash=?,otp_expires=?,attempts=0,updated_at=? WHERE user_id=? AND status='recovery_pending'").bind(otpHash,now+15*60*1000,now,account.id).run();
+  try {
+    await sendOtpEmail(env,{email:account.recovery_email,username:account.username,otp,subject:"Codice OTP recupero password Nexa Compute",intro:"Hai richiesto di reimpostare la password."});
+  } catch (error) {
+    await env.DB.prepare("UPDATE email_verifications SET status='recovery_pending',otp_hash=NULL,otp_expires=NULL,updated_at=? WHERE user_id=? AND status='recovery_code_sent' AND otp_hash=?").bind(now,account.id,otpHash).run();
+    console.error("Password recovery OTP email failed:",error);
+    return Response.json({error:"Impossibile inviare l’OTP. Riprova più tardi."},{status:502});
+  }
   return Response.json({ok:true});
 }
+
 async function resetPasswordWithOtp(request,env) {
   let body;try{body=await request.json();}catch{return bad("Dati di recupero non validi.");}
   const identifier=recoveryIdentifier(body),code=String(body.code||"").trim(),next=typeof body.password==="string"?body.password:"";
@@ -900,13 +933,22 @@ async function requestWithdrawalWalletChange(request, env) {
   const verified = await env.DB.prepare("SELECT email FROM email_verifications WHERE user_id=? AND status='verified'").bind(user.id).first();
   const email = String(verified?.email || (user.identifier.includes("@") ? user.identifier : "")).trim().toLowerCase();
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return Response.json({ error: "Indirizzo email verificato non disponibile." }, { status: 400 });
-  const saved = await env.DB.prepare("SELECT withdraw_wallets FROM settings WHERE user_id=?").bind(user.id).first();
-  let wallets = {}; try { wallets = JSON.parse(saved?.withdraw_wallets || "{}"); } catch {}
+  const existing = await env.DB.prepare("SELECT withdraw_wallets FROM settings WHERE user_id=?").bind(user.id).first();
+  let wallets = {}; try { wallets = JSON.parse(existing?.withdraw_wallets || "{}"); } catch {}
   if (!wallets[network]) return Response.json({ error: "Associa prima un indirizzo per questa rete." }, { status: 409 });
   if (wallets[network] === address) return Response.json({ error: "Il nuovo indirizzo coincide con quello attuale." }, { status: 400 });
   const now = Date.now();
   await env.DB.prepare("INSERT INTO withdrawal_wallet_changes (user_id,network,address,email,status,otp_hash,otp_expires,attempts,created_at,updated_at) VALUES (?,?,?,?,'pending',NULL,NULL,0,?,?) ON CONFLICT(user_id) DO UPDATE SET network=excluded.network,address=excluded.address,email=excluded.email,status='pending',otp_hash=NULL,otp_expires=NULL,attempts=0,created_at=excluded.created_at,updated_at=excluded.updated_at").bind(user.id,network,address,email,now,now).run();
-  return Response.json({ ok: true, status: "pending" });
+  const otp=generateOtpCode(),otpHash=await hash(otp,String(user.id)+":"+email+":"+address);
+  await env.DB.prepare("UPDATE withdrawal_wallet_changes SET status='code_sent',otp_hash=?,otp_expires=?,attempts=0,updated_at=? WHERE user_id=? AND status='pending'").bind(otpHash,now+15*60*1000,now,user.id).run();
+  try {
+    await sendOtpEmail(env,{email,username:user.username,otp,subject:"Codice OTP modifica wallet Nexa Compute",intro:"Hai richiesto di modificare il wallet di prelievo.",details:"Rete: "+network.toUpperCase()+"\nNuovo indirizzo: "+address});
+  } catch (error) {
+    await env.DB.prepare("UPDATE withdrawal_wallet_changes SET status='pending',otp_hash=NULL,otp_expires=NULL,updated_at=? WHERE user_id=? AND status='code_sent' AND otp_hash=?").bind(now,user.id,otpHash).run();
+    console.error("Wallet OTP delivery failed:",error);
+    return Response.json({error:"Impossibile inviare l’OTP. Riprova più tardi."},{status:502});
+  }
+  return Response.json({ ok: true, status: "code_sent" });
 }
 async function generateWithdrawalWalletOtp(request, env) {
   const access = await requireAdminPermission(request, env, "verification");
@@ -915,12 +957,18 @@ async function generateWithdrawalWalletOtp(request, env) {
   const userId = String(body.id || "");
   const row = await env.DB.prepare("SELECT c.user_id,c.network,c.address,c.email,c.status,u.username FROM withdrawal_wallet_changes c JOIN users u ON u.id=c.user_id WHERE c.user_id=?").bind(userId).first();
   if (!row || !["pending","code_sent"].includes(row.status)) return bad("Richiesta OTP wallet non disponibile.");
-  const bytes = new Uint32Array(1); crypto.getRandomValues(bytes);
-  const otp = String(bytes[0] % 1000000).padStart(6,"0"), now = Date.now();
-  const otpHash = await hash(otp,String(row.user_id)+":"+row.email+":"+row.address);
-  const updated = await env.DB.prepare("UPDATE withdrawal_wallet_changes SET status='code_sent',otp_hash=?,otp_expires=?,attempts=0,updated_at=? WHERE user_id=? AND status=?").bind(otpHash,now+15*60*1000,now,row.user_id,row.status).run();
-  if (!updated.meta?.changes) return Response.json({error:"Richiesta OTP già aggiornata."},{status:409});
-  return Response.json({ok:true,email:row.email,username:row.username,network:row.network,address:row.address,otp,expires_at:now+15*60*1000});
+  const otp=generateOtpCode(),now=Date.now();
+  const otpHash=await hash(otp,String(row.user_id)+":"+row.email+":"+row.address);
+  const updated=await env.DB.prepare("UPDATE withdrawal_wallet_changes SET status='code_sent',otp_hash=?,otp_expires=?,attempts=0,updated_at=? WHERE user_id=? AND status=?").bind(otpHash,now+15*60*1000,now,row.user_id,row.status).run();
+  if(!updated.meta?.changes) return Response.json({error:"Richiesta OTP già aggiornata."},{status:409});
+  try {
+    await sendOtpEmail(env,{email:row.email,username:row.username,otp,subject:"Codice OTP modifica wallet Nexa Compute",intro:"Hai richiesto di modificare il wallet di prelievo.",details:"Rete: "+row.network.toUpperCase()+"\nNuovo indirizzo: "+row.address});
+  } catch(error) {
+    await env.DB.prepare("UPDATE withdrawal_wallet_changes SET status=?,otp_hash=NULL,otp_expires=NULL,updated_at=? WHERE user_id=? AND status='code_sent' AND otp_hash=?").bind(row.status,now,row.user_id,otpHash).run();
+    console.error("Admin wallet OTP delivery failed:",error);
+    return Response.json({error:"Impossibile inviare l’OTP. Riprova più tardi."},{status:502});
+  }
+  return Response.json({ok:true,email:row.email,expires_at:now+15*60*1000});
 }
 async function verifyWithdrawalWalletChange(request, env) {
   const user = await sessionUser(request, env);
@@ -1287,12 +1335,21 @@ async function requestEmailVerification(request, env) {
   let body;try{body=await request.json();}catch{return bad("Indirizzo email non valido.");}
   const email=String(body.email||"").trim().toLowerCase();
   if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254) return bad("Inserisci un indirizzo email valido.");
-  const now=Date.now(),previous=await env.DB.prepare("SELECT status,otp_expires,updated_at FROM email_verifications WHERE user_id=?").bind(user.id).first();
-  if(previous?.status==="code_sent"&&Number(previous.otp_expires||0)>now) return Response.json({ok:true,status:"code_sent"});
-  if(previous?.status==="pending"&&now-Number(previous.updated_at||0)<60000) return Response.json({ok:true,status:"pending"});
+  const now=Date.now(),previous=await env.DB.prepare("SELECT email,status,otp_expires,updated_at FROM email_verifications WHERE user_id=?").bind(user.id).first();
+  if(previous?.email===email&&previous.status==="code_sent"&&Number(previous.otp_expires||0)>now) return Response.json({ok:true,status:"code_sent"});
   await env.DB.prepare("INSERT INTO email_verifications (user_id,email,status,created_at,updated_at,otp_hash,otp_expires,attempts) VALUES (?,?, 'pending',?,?,NULL,NULL,0) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,status='pending',created_at=excluded.created_at,updated_at=excluded.updated_at,otp_hash=NULL,otp_expires=NULL,attempts=0").bind(user.id,email,now,now).run();
-  return Response.json({ok:true,status:"pending"});
+  const otp=generateOtpCode(),otpHash=await hash(otp,String(user.id)+":"+email);
+  await env.DB.prepare("UPDATE email_verifications SET status='code_sent',otp_hash=?,otp_expires=?,attempts=0,updated_at=? WHERE user_id=? AND status='pending'").bind(otpHash,now+15*60*1000,now,user.id).run();
+  try {
+    await sendOtpEmail(env,{email,username:user.username,otp,subject:"Codice OTP verifica email Nexa Compute",intro:"Hai richiesto di verificare il tuo indirizzo email."});
+  } catch (error) {
+    await env.DB.prepare("UPDATE email_verifications SET status='pending',otp_hash=NULL,otp_expires=NULL,updated_at=? WHERE user_id=? AND status='code_sent' AND otp_hash=?").bind(now,user.id,otpHash).run();
+    console.error("Email verification OTP delivery failed:",error);
+    return Response.json({error:"Impossibile inviare l’OTP. Riprova più tardi."},{status:502});
+  }
+  return Response.json({ok:true,status:"code_sent"});
 }
+
 async function verifyEmailCode(request, env) {
   const user = await sessionUser(request, env);
   if (!user) return Response.json({ error: "Non autenticato." }, { status: 401 });
@@ -1403,18 +1460,26 @@ async function adminEmailVerifications(request, env) {
 }
 async function generateEmailOtp(request, env) {
   const access=await requireAdminPermission(request,env,"verification");
-  if(!access)return Response.json({error:"Permesso amministratore mancante."},{status:403});
+  if(!access) return Response.json({error:"Permesso amministratore mancante."},{status:403});
   const body=await request.json(),userId=String(body.id||"");
   const row=await env.DB.prepare("SELECT e.user_id,e.email,e.status,u.username FROM email_verifications e JOIN users u ON u.id=e.user_id WHERE e.user_id=?").bind(userId).first();
   const allowed=["pending","code_sent","recovery_pending","recovery_code_sent"];
-  if(!row||!allowed.includes(row.status))return bad("Richiesta OTP non disponibile.");
+  if(!row||!allowed.includes(row.status)) return bad("Richiesta OTP non disponibile.");
   const recovery=row.status.startsWith("recovery_"),status=recovery?"recovery_code_sent":"code_sent";
-  const bytes=new Uint32Array(1);crypto.getRandomValues(bytes);const otp=String(bytes[0]%1000000).padStart(6,"0"),now=Date.now();
+  const otp=generateOtpCode(),now=Date.now();
   const otpHash=await hash(otp,String(row.user_id)+":"+row.email);
   const updated=await env.DB.prepare("UPDATE email_verifications SET status=?,otp_hash=?,otp_expires=?,attempts=0,updated_at=? WHERE user_id=? AND status=?").bind(status,otpHash,now+15*60*1000,now,row.user_id,row.status).run();
-  if(!updated.meta?.changes)return Response.json({error:"Richiesta OTP già aggiornata."},{status:409});
-  return Response.json({ok:true,email:row.email,username:row.username,otp,expires_at:now+15*60*1000,recovery});
+  if(!updated.meta?.changes) return Response.json({error:"Richiesta OTP già aggiornata."},{status:409});
+  try {
+    await sendOtpEmail(env,{email:row.email,username:row.username,otp,subject:recovery?"Codice OTP recupero password Nexa Compute":"Codice OTP verifica email Nexa Compute",intro:recovery?"Hai richiesto di reimpostare la password.":"Hai richiesto di verificare il tuo indirizzo email."});
+  } catch(error) {
+    await env.DB.prepare("UPDATE email_verifications SET status=?,otp_hash=NULL,otp_expires=NULL,updated_at=? WHERE user_id=? AND status=? AND otp_hash=?").bind(row.status,now,row.user_id,status,otpHash).run();
+    console.error("Admin email OTP delivery failed:",error);
+    return Response.json({error:"Impossibile inviare l’OTP. Riprova più tardi."},{status:502});
+  }
+  return Response.json({ok:true,email:row.email,expires_at:now+15*60*1000,recovery});
 }
+
 function isProjectOwner(request) {
   const userId = request.headers.get("x-websim-user-id");
   const ownerId = request.headers.get("x-websim-project-owner-id");
@@ -1762,14 +1827,16 @@ const kycBlobStore = {
   async put(name, data) { const file=path.basename(String(name)).replace(/[^a-zA-Z0-9_.-]/g,'_'); await fs.mkdir(KYC_STORAGE_DIR,{recursive:true}); await fs.writeFile(path.join(KYC_STORAGE_DIR,file),Buffer.from(data)); return {url:'kyc-private://'+file}; },
   async get(url) { const file=path.basename(String(url).replace(/^kyc-private:\/\//,'')); const bytes=await fs.readFile(path.join(KYC_STORAGE_DIR,file)); return new Response(bytes,{headers:{'Content-Type':'application/octet-stream'}}); }
 };
-const env = { DB: makeD1Adapter(libsql), BLOB: kycBlobStore, TURSO_DB_BOUND: true };
+const env = { DB: makeD1Adapter(libsql), BLOB: kycBlobStore, TURSO_DB_BOUND: true, RESEND_API_KEY: process.env.RESEND_API_KEY };
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 app.use('/api/kyc', express.raw({ type: () => true, limit: '11mb' }));
 const ADMIN_COOKIE = 'nexa_render_admin';
-const SESSION_SECRET = process.env.SESSION_SECRET || process.env.ADMIN_PASSWORD || 'configure-SESSION_SECRET-before-production';
+const ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || process.env.ADMIN_USER || '').trim();
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || process.env.ADMIN_PASS || '');
+const SESSION_SECRET = process.env.SESSION_SECRET || ADMIN_PASSWORD || 'configure-SESSION_SECRET-before-production';
 function signAdmin(payload) { return createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url'); }
 function constantTimeEqual(a, b) {
   const left = Buffer.from(String(a || ''));
@@ -1791,7 +1858,7 @@ function isRenderAdmin(req) {
   if (!constantTimeEqual(signature, signAdmin(payload))) return false;
   try {
     const session = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    return session.user === process.env.ADMIN_USERNAME && Number(session.exp) > Date.now();
+    return session.user === ADMIN_USERNAME && Number(session.exp) > Date.now();
   } catch { return false; }
 }
 function setAdminCookie(res, value, maxAge) {
@@ -1799,7 +1866,7 @@ function setAdminCookie(res, value, maxAge) {
   res.setHeader('Set-Cookie', ADMIN_COOKIE + '=' + value + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + maxAge + secure);
 }
 app.post('/api/admin/login', async (req, res) => {
-  const expectedUser = process.env.ADMIN_USERNAME || '', expectedPassword = process.env.ADMIN_PASSWORD || '';
+  const expectedUser = ADMIN_USERNAME, expectedPassword = ADMIN_PASSWORD;
   if (expectedUser && expectedPassword && constantTimeEqual(req.body?.username, expectedUser) && constantTimeEqual(req.body?.password, expectedPassword)) {
     const payload = Buffer.from(JSON.stringify({ user: expectedUser, exp: Date.now() + 12 * 60 * 60 * 1000 })).toString('base64url');
     setAdminCookie(res, payload + '.' + signAdmin(payload), 12 * 60 * 60);
@@ -1825,7 +1892,7 @@ app.all('/api/*', async (req, res) => {
     if (admin) {
       headers.set('x-websim-user-id', 'render-admin');
       headers.set('x-websim-project-owner-id', 'render-admin');
-      headers.set('x-websim-username', process.env.ADMIN_USERNAME || 'admin');
+      headers.set('x-websim-username', ADMIN_USERNAME || 'admin');
     }
     const method = req.method.toUpperCase();
     const hasBody = !['GET', 'HEAD'].includes(method) && req.body !== undefined;
@@ -1851,5 +1918,5 @@ const port = Number(process.env.PORT) || 10000;
 app.listen(port, '0.0.0.0', () => {
   console.log('Nexa Compute listening on port ' + port);
   if (databaseUrl.startsWith('file:')) console.warn('Using local SQLite storage. Configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN for durable production storage.');
-  if (!process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD) console.warn('Set ADMIN_USERNAME and ADMIN_PASSWORD in Render environment variables to enable admin login.');
+  if (!ADMIN_USERNAME || !ADMIN_PASSWORD) console.warn('Set ADMIN_USERNAME/ADMIN_USER and ADMIN_PASSWORD/ADMIN_PASS in Render environment variables to enable admin login.');
 });
