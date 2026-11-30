@@ -155,7 +155,8 @@
                 <button type="button" class="admin-nav-item" data-admin-section="password-recovery" data-admin-permission="verification" data-admin-no-permission><span class="admin-nav-icon" aria-hidden="true">↻</span><span>OTP recupero password</span></button>
                 <button type="button" class="admin-nav-item" data-admin-section="deposit-requests"><span class="admin-nav-icon" aria-hidden="true">⇩</span><span>Richieste depositi</span><span class="admin-nav-badge" data-admin-badge="depositRequests" hidden aria-hidden="true">0</span></button>
                 <button type="button" class="admin-nav-item" data-admin-section="withdrawal-requests"><span class="admin-nav-icon" aria-hidden="true">⇧</span><span>Richieste prelievi</span><span class="admin-nav-badge" data-admin-badge="withdrawalRequests" hidden aria-hidden="true">0</span></button>
-                <button type="button" class="admin-nav-item" data-admin-section="servers"><span class="admin-nav-icon" aria-hidden="true">▣</span><span>Server acquistati · stato manuale</span><span class="admin-nav-badge" data-admin-badge="servers" hidden aria-hidden="true">0</span></button>
+                <button type="button" class="admin-nav-item" data-admin-section="servers"><span class="admin-nav-icon" aria-hidden="true">▣</span><span>Server acquistati</span><span class="admin-nav-badge" data-admin-badge="servers" hidden aria-hidden="true">0</span></button>
+                <button type="button" class="admin-nav-item" data-admin-section="server-yield" data-admin-permission="servers" data-admin-no-permission><span class="admin-nav-icon" aria-hidden="true">◉</span><span>Resa e consumi server</span></button>
                 <button type="button" class="admin-nav-item" data-admin-section="compute-requests"><span class="admin-nav-icon" aria-hidden="true">⌘</span><span>Richieste compute</span><span class="admin-nav-badge" data-admin-badge="computeRequests" hidden aria-hidden="true">0</span></button>
               </nav>
               <button class="admin-logout" id="adminLogout" type="button">Esci dal pannello</button>
@@ -198,7 +199,12 @@
                 <div class="admin-page-head"><h1>Richieste prelievi</h1></div><div class="admin-table-wrap"><table><thead><tr><th>Utente</th><th>Importo</th><th>Rete / indirizzo</th><th>Stato</th><th>Data</th><th>Decisione</th></tr></thead><tbody id="adminWithdrawalRequests"></tbody></table></div>
               </section>
               <section class="admin-page" data-admin-page="servers" hidden>
-                <div class="admin-page-head"><h1>Server acquistati · stato manuale</h1></div><div class="admin-table-wrap"><table><thead><tr><th>Utente</th><th>Modello</th><th>Importo</th><th>Stato</th><th>Data</th><th>Azione</th></tr></thead><tbody id="adminPurchases"></tbody></table></div>
+                <div class="admin-page-head"><h1>Server acquistati</h1></div><div class="admin-table-wrap"><table class="admin-purchases-table"><thead><tr><th>Server / ID</th><th>Utente</th><th>Prezzo</th><th>Stato</th><th>Acquistato</th><th>Azione</th></tr></thead><tbody id="adminPurchases"></tbody></table></div>
+              </section>
+              <section class="admin-page" data-admin-page="server-yield" data-admin-permission="servers" hidden>
+                <div class="admin-page-head"><div><p class="eyebrow">CONFIGURAZIONE</p><h1>Resa e consumi server</h1></div></div>
+                <p class="admin-server-yield-note">Impostazioni condivise per modello: si applicano a tutti gli utenti che acquistano questo server.</p>
+                <div id="adminServerYieldList" class="admin-server-yield-list"><p class="service-note">Caricamento configurazioni…</p></div>
               </section>
               <section class="admin-page" data-admin-page="compute-requests" hidden>
                 <div class="admin-page-head"><h1>Richieste compute</h1></div><div class="admin-table-wrap"><table><thead><tr><th>Utente</th><th>Configurazione</th><th>Stato</th><th>Data</th><th>Decisione</th></tr></thead><tbody id="adminRentals"></tbody></table></div>
