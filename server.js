@@ -257,12 +257,22 @@ async function accrue(env, userId) {
   return wallet;
 }
 
+function defaultServerDailyPercent(productId, price) {
+  const amount = Number(price || 0);
+  return amount > 0 ? (COMPUTE_CATALOG.get(productId)?.daily || 0) / amount * 100 : 0;
+}
+function serverDailyYield(server) {
+  const gross = server.daily_percent === null || server.daily_percent === undefined
+    ? (COMPUTE_CATALOG.get(server.product_id)?.daily || 0)
+    : Math.max(0, Number(server.price || 0)) * Math.max(0, Number(server.daily_percent || 0)) / 100;
+  return Math.max(0, gross - Math.max(0, Number(server.energy_daily_cost || 0)));
+}
 async function accrueServerEarnings(env, userId) {
   await env.DB.prepare("INSERT OR IGNORE INTO wallets (user_id, deposit, earnings, total_deposited, total_earned, total_withdrawn) VALUES (?,0,0,0,0,0)").bind(userId).run();
-  const rows = (await env.DB.prepare("SELECT s.purchase_id,s.status,s.updated_at,s.active_since,s.yield_total,s.credited_yield,p.product_id FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id WHERE s.user_id=?").bind(userId).all()).results || [];
+  const rows = (await env.DB.prepare("SELECT s.purchase_id,s.status,s.updated_at,s.active_since,s.yield_total,s.credited_yield,s.daily_percent,s.energy_daily_cost,p.product_id,p.price FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id WHERE s.user_id=?").bind(userId).all()).results || [];
   const now = Date.now();
   for (const row of rows) {
-    const daily = COMPUTE_CATALOG.get(row.product_id)?.daily || 0;
+    const daily = serverDailyYield(row);
     const activeSince = row.status === "active" ? Number(row.active_since || row.updated_at || now) : 0;
     const total = Number(row.yield_total || 0) + (activeSince ? daily * Math.max(0, now - activeSince) / DAY : 0);
     const credited = Number(row.credited_yield || 0);
@@ -560,7 +570,9 @@ const websimWorker = {
         yield_total REAL NOT NULL DEFAULT 0,
         active_seconds REAL NOT NULL DEFAULT 0,
         active_since INTEGER,
-        credited_yield REAL NOT NULL DEFAULT 0
+        credited_yield REAL NOT NULL DEFAULT 0,
+        daily_percent REAL,
+        energy_daily_cost REAL NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS server_instances_user ON server_instances (user_id, status);
       CREATE TABLE IF NOT EXISTS server_maintenance_payments (
@@ -622,6 +634,8 @@ const websimWorker = {
     if (!serverColumns.some(column => column.name === "active_seconds")) await env.DB.prepare("ALTER TABLE server_instances ADD COLUMN active_seconds REAL NOT NULL DEFAULT 0").run();
     if (!serverColumns.some(column => column.name === "active_since")) await env.DB.prepare("ALTER TABLE server_instances ADD COLUMN active_since INTEGER").run();
     if (!serverColumns.some(column => column.name === "credited_yield")) await env.DB.prepare("ALTER TABLE server_instances ADD COLUMN credited_yield REAL NOT NULL DEFAULT 0").run();
+    if (!serverColumns.some(column => column.name === "daily_percent")) await env.DB.prepare("ALTER TABLE server_instances ADD COLUMN daily_percent REAL").run();
+    if (!serverColumns.some(column => column.name === "energy_daily_cost")) await env.DB.prepare("ALTER TABLE server_instances ADD COLUMN energy_daily_cost REAL NOT NULL DEFAULT 0").run();
     const earningColumns = (await env.DB.prepare("PRAGMA table_info(earning_credits)").all()).results || [];
     if (!earningColumns.some(column => column.name === "earning_type")) await env.DB.prepare("ALTER TABLE earning_credits ADD COLUMN earning_type TEXT NOT NULL DEFAULT 'investment'").run();
     if (!earningColumns.some(column => column.name === "server_purchase_id")) await env.DB.prepare("ALTER TABLE earning_credits ADD COLUMN server_purchase_id TEXT").run();
@@ -1345,15 +1359,15 @@ async function getServers(request, env) {
   const user = await sessionUser(request, env);
   if (!user) return Response.json({ error: "Non autenticato." }, { status: 401 });
   await accrueServerEarnings(env, user.id);
-  const rows = (await env.DB.prepare("SELECT p.id AS purchase_id, p.product_id, p.price, p.purchased_at, s.status, s.updated_at, s.yield_total, s.active_seconds, s.active_since FROM compute_purchases p JOIN server_instances s ON s.purchase_id=p.id WHERE p.user_id=? ORDER BY p.purchased_at DESC").bind(user.id).all()).results || [];
+  const rows = (await env.DB.prepare("SELECT p.id AS purchase_id, p.product_id, p.price, p.purchased_at, s.status, s.updated_at, s.yield_total, s.active_seconds, s.active_since,s.daily_percent,s.energy_daily_cost FROM compute_purchases p JOIN server_instances s ON s.purchase_id=p.id WHERE p.user_id=? ORDER BY p.purchased_at DESC").bind(user.id).all()).results || [];
   const now = Date.now();
   const servers = rows.map(row => {
-    const model = COMPUTE_CATALOG.get(row.product_id) || { daily: 0 };
+    const dailyYield = serverDailyYield(row);
     const activeSince = row.status === "active" ? Number(row.active_since || row.updated_at) : null;
     const runningSeconds = activeSince ? Math.max(0, (now - activeSince) / 1000) : 0;
     const activeSeconds = Number(row.active_seconds || 0) + runningSeconds;
-    const totalYield = Number(row.yield_total || 0) + model.daily * activeSeconds / 86400;
-    return { ...row, total_yield: totalYield, active_seconds: activeSeconds, maintenance_fee: Math.round(Number(row.price || 0) * 5) / 100 };
+    const totalYield = Number(row.yield_total || 0) + dailyYield * activeSeconds / 86400;
+    return { ...row, daily_yield: row.status === "active" ? dailyYield : 0, total_yield: totalYield, active_seconds: activeSeconds, maintenance_fee: Math.round(Number(row.price || 0) * 5) / 100 };
   });
   const payments = (await env.DB.prepare("SELECT id, purchase_id, amount, created_at, maintenance_started_at FROM server_maintenance_payments WHERE user_id=? ORDER BY created_at DESC").bind(user.id).all()).results || [];
   return Response.json({ servers, maintenance_payments: payments });
@@ -1395,12 +1409,16 @@ async function setServerStatus(request, env) {
   const purchaseId = typeof body.purchase_id === "string" ? body.purchase_id.trim() : "";
   const status = body.status;
   if (!purchaseId || !["active", "offline", "pending", "maintenance"].includes(status)) return bad("Stato server non valido.");
-  const current = await env.DB.prepare("SELECT s.user_id,s.status,s.updated_at,s.active_since,s.yield_total,s.active_seconds,s.credited_yield,p.product_id,p.price FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id WHERE s.purchase_id=?").bind(purchaseId).first();
+  const current = await env.DB.prepare("SELECT s.user_id,s.status,s.updated_at,s.active_since,s.yield_total,s.active_seconds,s.credited_yield,s.daily_percent,s.energy_daily_cost,p.product_id,p.price FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id WHERE s.purchase_id=?").bind(purchaseId).first();
   if (!current) return Response.json({ error: "Acquisto server non trovato." }, { status: 404 });
   const nextProduct = body.product_id === undefined ? current.product_id : String(body.product_id);
   if (!COMPUTE_CATALOG.has(nextProduct)) return bad("Modello non valido.");
   const nextPrice = body.price === undefined ? Number(current.price) : Number(body.price);
   if (!Number.isFinite(nextPrice) || nextPrice <= 0 || nextPrice > 1e12) return bad("Prezzo server non valido.");
+  const nextDailyPercent = body.daily_percent === undefined ? (current.daily_percent == null ? null : Number(current.daily_percent)) : Number(body.daily_percent);
+  if (body.daily_percent !== undefined && (!Number.isFinite(nextDailyPercent) || nextDailyPercent < 0 || nextDailyPercent > 100)) return bad("Dati server non validi.");
+  const nextEnergyCost = body.energy_daily_cost === undefined ? Number(current.energy_daily_cost || 0) : Number(body.energy_daily_cost);
+  if (!Number.isFinite(nextEnergyCost) || nextEnergyCost < 0 || nextEnergyCost > 1e9) return bad("Dati server non validi.");
   const values = {};
   for (const key of ["yield_total", "active_seconds", "credited_yield"]) {
     const raw = body[key] === undefined ? Number(current[key] || 0) : Number(body[key]);
@@ -1414,24 +1432,26 @@ async function setServerStatus(request, env) {
   const now = Date.now();
   let yieldTotal = Number(current.yield_total || 0), activeSeconds = Number(current.active_seconds || 0);
   let activeSince = current.status === "active" ? Number(current.active_since || current.updated_at || now) : null;
-  if (current.status === "active" && status !== "active") {
-    const elapsed = Math.max(0, (now - activeSince) / 1000);
-    activeSeconds += elapsed;
-    yieldTotal += (COMPUTE_CATALOG.get(current.product_id)?.daily || 0) * elapsed / 86400;
-    activeSince = null;
-  } else if (current.status !== "active" && status === "active") activeSince = now;
+  const currentPercent = current.daily_percent == null ? defaultServerDailyPercent(current.product_id, current.price) : Number(current.daily_percent);
+  const nextPercent = nextDailyPercent == null ? defaultServerDailyPercent(nextProduct, nextPrice) : nextDailyPercent;
+  const settingsChanged = nextProduct !== current.product_id || nextPrice !== Number(current.price) || Math.abs(nextPercent - currentPercent) > 1e-8 || Math.abs(nextEnergyCost - Number(current.energy_daily_cost || 0)) > 1e-9;
   const yieldEdited = body.yield_total !== undefined && values.yield_total !== Number(current.yield_total || 0);
   const secondsEdited = body.active_seconds !== undefined && values.active_seconds !== Number(current.active_seconds || 0);
+  if (current.status === "active" && (status !== "active" || settingsChanged || yieldEdited || secondsEdited)) {
+    const elapsed = Math.max(0, (now - activeSince) / 1000);
+    activeSeconds += elapsed;
+    yieldTotal += serverDailyYield(current) * elapsed / 86400;
+    activeSince = status === "active" ? now : null;
+  } else if (current.status !== "active" && status === "active") activeSince = now;
   const finalYield = yieldEdited ? values.yield_total : yieldTotal;
   const finalSeconds = secondsEdited ? values.active_seconds : activeSeconds;
-  if (current.status === "active" && status === "active" && (yieldEdited || secondsEdited)) activeSince = now;
   const finalCredited = values.credited_yield;
   const result = await env.DB.batch([
-    env.DB.prepare("UPDATE server_instances SET status=?,updated_at=?,updated_by=?,yield_total=?,active_seconds=?,active_since=?,credited_yield=? WHERE purchase_id=?").bind(status,now,request.headers.get("x-websim-user-id"),finalYield,finalSeconds,activeSince,finalCredited,purchaseId),
+    env.DB.prepare("UPDATE server_instances SET status=?,updated_at=?,updated_by=?,yield_total=?,active_seconds=?,active_since=?,credited_yield=?,daily_percent=?,energy_daily_cost=? WHERE purchase_id=?").bind(status,now,request.headers.get("x-websim-user-id"),finalYield,finalSeconds,activeSince,finalCredited,nextDailyPercent,nextEnergyCost,purchaseId),
     env.DB.prepare("UPDATE compute_purchases SET product_id=?,price=? WHERE id=?").bind(nextProduct,nextPrice,purchaseId)
   ]);
   if (!result[0]?.meta?.changes) return Response.json({ error: "Server non aggiornato." }, { status: 409 });
-  return Response.json({ ok: true, purchase_id: purchaseId, status, product_id: nextProduct, price: nextPrice });
+  return Response.json({ ok: true, purchase_id: purchaseId, status, product_id: nextProduct, price: nextPrice, daily_percent: nextDailyPercent, energy_daily_cost: nextEnergyCost });
 }
 
 async function getEmailVerification(request, env) {
@@ -1804,7 +1824,7 @@ async function adminUserDetails(request, env) {
     env.DB.prepare("SELECT id,amount,net,date FROM withdrawals WHERE user_id=? ORDER BY date DESC,id DESC").bind(id).all(),
     env.DB.prepare("SELECT id,kind,amount,status,created_at,reviewed_at,network,tx_hash,withdrawal_address FROM account_requests WHERE user_id=? ORDER BY created_at DESC,id DESC").bind(id).all(),
     env.DB.prepare("SELECT id,product_id,status,created_at,reviewed_at FROM compute_rentals WHERE user_id=? ORDER BY created_at DESC,id DESC").bind(id).all(),
-    env.DB.prepare("SELECT p.id AS purchase_id,p.product_id,p.price,p.purchased_at,s.status,s.updated_at,s.updated_by,s.yield_total,s.active_seconds,s.active_since,s.credited_yield FROM compute_purchases p JOIN server_instances s ON s.purchase_id=p.id WHERE p.user_id=? ORDER BY p.purchased_at DESC").bind(id).all(),
+    env.DB.prepare("SELECT p.id AS purchase_id,p.product_id,p.price,p.purchased_at,s.status,s.updated_at,s.updated_by,s.yield_total,s.active_seconds,s.active_since,s.credited_yield,s.daily_percent,s.energy_daily_cost FROM compute_purchases p JOIN server_instances s ON s.purchase_id=p.id WHERE p.user_id=? ORDER BY p.purchased_at DESC").bind(id).all(),
     env.DB.prepare("SELECT id,investment_id,amount,created_at,earning_type,server_purchase_id FROM earning_credits WHERE user_id=? ORDER BY created_at DESC,id DESC").bind(id).all(),
     env.DB.prepare("SELECT id,referrer_id,referred_user_id,source_kind,source_id,amount,applied,created_at FROM referral_commissions WHERE referrer_id=? OR referred_user_id=? ORDER BY created_at DESC,id DESC").bind(id,id).all(),
     env.DB.prepare("SELECT id,username,identifier,created_at FROM users WHERE referred_by=? ORDER BY created_at DESC").bind(id).all(),
