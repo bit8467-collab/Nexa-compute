@@ -2157,6 +2157,7 @@ app.all('/api/*', async (req, res) => {
     return res.status(500).json({ error: 'Errore del server.' });
   }
 });
+app.get(/^\/{2,}$/, (req, res) => { const queryAt = req.originalUrl.indexOf('?'); return res.redirect(302, '/' + (queryAt >= 0 ? req.originalUrl.slice(queryAt) : '')); });
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get('/script.js', (req, res) => res.sendFile(path.join(__dirname, 'script.js')));
