@@ -158,6 +158,7 @@
                 <button type="button" class="admin-nav-item" data-admin-section="servers"><span class="admin-nav-icon" aria-hidden="true">▣</span><span>Server acquistati</span><span class="admin-nav-badge" data-admin-badge="servers" hidden aria-hidden="true">0</span></button>
                 <button type="button" class="admin-nav-item" data-admin-section="server-yield" data-admin-permission="servers" data-admin-no-permission><span class="admin-nav-icon" aria-hidden="true">◉</span><span>Resa e consumi server</span></button>
                 <button type="button" class="admin-nav-item" data-admin-section="compute-requests"><span class="admin-nav-icon" aria-hidden="true">⌘</span><span>Richieste compute</span><span class="admin-nav-badge" data-admin-badge="computeRequests" hidden aria-hidden="true">0</span></button>
+                <button type="button" class="admin-nav-item" data-admin-section="automation" data-admin-permission="automation" data-admin-no-permission><span class="admin-nav-icon" aria-hidden="true">⟳</span><span>Automazioni</span></button>
               </nav>
               <button class="admin-logout" id="adminLogout" type="button">Esci dal pannello</button>
             </aside>
@@ -208,6 +209,14 @@
               </section>
               <section class="admin-page" data-admin-page="compute-requests" hidden>
                 <div class="admin-page-head"><h1>Richieste compute</h1></div><div class="admin-table-wrap"><table><thead><tr><th>Utente</th><th>Configurazione</th><th>Stato</th><th>Data</th><th>Decisione</th></tr></thead><tbody id="adminRentals"></tbody></table></div>
+              </section>
+              <section class="admin-page" data-admin-page="automation" data-admin-permission="automation" hidden>
+                <div class="admin-page-head"><div><p class="eyebrow">CONTROLLO</p><h1>Automazioni</h1></div></div>
+                <div class="automation-settings-list">
+                  <article class="automation-setting-card"><div><h2>Depositi automatici blockchain</h2><p>Verifica e accredita automaticamente i depositi confermati sulla blockchain.</p></div><button type="button" class="automation-toggle" id="toggleAutomaticDeposits" aria-pressed="false" disabled>…</button></article>
+                  <article class="automation-setting-card"><div><h2>Attivazione automatica dei server</h2><p>I server in attesa vengono attivati dopo il ritardo impostato qui sotto.</p><div class="automation-delay"><label for="serverActivationDelay">Ritardo di attivazione (minuti)</label><input id="serverActivationDelay" type="number" min="1" max="10080" step="1" value="60" disabled><button type="button" class="admin-action approve" id="saveServerActivationDelay" disabled>Salva ritardo</button></div></div><button type="button" class="automation-toggle" id="toggleAutomaticServerActivation" aria-pressed="false" disabled>…</button></article>
+                </div>
+                <p class="admin-user-message automation-settings-message" id="automationSettingsMessage" role="status"></p>
               </section>
             </main>
           </div>
