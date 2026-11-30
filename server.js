@@ -635,6 +635,13 @@ const websimWorker = {
     await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS account_requests_tx_hash ON account_requests(tx_hash) WHERE tx_hash IS NOT NULL").run();
 
 
+    if (method === "POST" && path === "/api/internal/deposit-scan") {
+      const expected = String(env.DEPOSIT_SCAN_KEY || "");
+      if (!expected || request.headers.get("x-deposit-scan-key") !== expected) return Response.json({ error: "Non autorizzato." }, { status: 403 });
+      let scanBody = {}; try { scanBody = await request.json(); } catch {}
+      const scanResult = await scanPendingDeposits(env, null, scanBody.after);
+      return Response.json({ ok: true, ...scanResult });
+    }
     const tokenUser=await sessionUser(request,env);
     if(tokenUser&&!isProjectOwner(request)) {
       const tokenRole=await operatorRoleForUser(env,tokenUser.id);
@@ -1040,9 +1047,111 @@ async function createRental(request, env) {
 }
 
 
+function hexToTronAddress(value) {
+  const input = String(value || '').trim().replace(/^0x/i, '');
+  if (/^(41)?[0-9a-fA-F]{40}$/.test(input)) return input.toLowerCase().startsWith('41') ? input.toLowerCase() : '41' + input.toLowerCase();
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  if (!input || !input.startsWith('T')) return '';
+  let number = 0n;
+  for (const char of input) { const digit = alphabet.indexOf(char); if (digit < 0) return ''; number = number * 58n + BigInt(digit); }
+  let hex = number.toString(16).padStart(50, '0');
+  hex = hex.slice(0, -8);
+  return hex.length >= 42 ? hex.slice(-42).toLowerCase() : '';
+}
+function sameTronAddress(left, right) {
+  const a = hexToTronAddress(left), b = hexToTronAddress(right);
+  return !!a && !!b && a === b;
+}
+function depositAmountAtomic(amount, decimals) {
+  const value = Number(amount);
+  if (!Number.isFinite(value) || value <= 0 || Math.abs(value - Math.round(value * 100) / 100) > 1e-8) return null;
+  return BigInt(Math.round(value * 100)) * (10n ** BigInt(decimals - 2));
+}
+async function verifyUsdtDeposit(env, deposit, address) {
+  const txHash = String(deposit.tx_hash || '').trim();
+  const required = depositAmountAtomic(deposit.amount, deposit.network === 'trc20' ? 6 : 18);
+  if (required === null) return false;
+  if (deposit.network === 'bep20') {
+    const endpoint = String(env.BSC_RPC_URL || 'https://bsc-dataseed.binance.org').trim();
+    const rpc = async (method, params) => {
+      const response = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+      if (!response.ok) throw new Error('BSC RPC HTTP ' + response.status);
+      const body = await response.json();
+      if (body.error || body.result == null) throw new Error(body.error?.message || 'BSC RPC response unavailable');
+      return body.result;
+    };
+    const receipt = await rpc('eth_getTransactionReceipt', [txHash.startsWith('0x') ? txHash : '0x' + txHash]);
+    if (!receipt || receipt.status !== '0x1' || !receipt.blockNumber) return false;
+    const latest = BigInt(await rpc('eth_blockNumber', []));
+    const block = BigInt(receipt.blockNumber);
+    const confirmations = Math.max(1, Number.parseInt(env.DEPOSIT_CONFIRMATIONS || '12', 10) || 12);
+    if (latest < block || latest - block + 1n < BigInt(confirmations)) return false;
+    const token = '0x55d398326f99059ff775485246999027b3197955';
+    const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+    const recipient = String(address || '').toLowerCase().replace(/^0x/, '').padStart(64, '0');
+    let received = 0n;
+    for (const log of receipt.logs || []) {
+      if (String(log.address || '').toLowerCase() !== token || String(log.topics?.[0] || '').toLowerCase() !== transferTopic || String(log.topics?.[2] || '').toLowerCase().replace(/^0x/, '') !== recipient) continue;
+      try { received += BigInt(log.data || '0x0'); } catch {}
+    }
+    return received === required;
+  }
+  if (deposit.network === 'trc20') {
+    const base = String(env.TRONGRID_API_URL || 'https://api.trongrid.io').trim().replace(/\/+$/, '');
+    const headers = {};
+    if (env.TRONGRID_API_KEY) headers['TRON-PRO-API-KEY'] = String(env.TRONGRID_API_KEY).trim();
+    const response = await fetch(base + '/v1/transactions/' + encodeURIComponent(txHash) + '/events?only_confirmed=true&limit=200', { headers });
+    if (!response.ok) throw new Error('TronGrid HTTP ' + response.status);
+    const body = await response.json();
+    const tokenBase58 = 'TXLAQ63Xg1NAzckPwKHvzw7CSEmLMEqcdj';
+    const tokenHex = '41a614f803b6fd780986a42c78ec9c7f77e6ded13c';
+    let received = 0n;
+    for (const event of body.data || []) {
+      if (event.event_name !== 'Transfer' || !(sameTronAddress(event.contract_address, tokenBase58) || String(event.contract_address || '').toLowerCase() === tokenHex)) continue;
+      if (!sameTronAddress(event.result?.to, address)) continue;
+      try { received += BigInt(String(event.result?.value || '0')); } catch {}
+    }
+    return received === required;
+  }
+  return false;
+}
+async function creditVerifiedDeposit(env, id) {
+  const key = makeToken(), now = Date.now();
+  const results = await env.DB.batch([
+    env.DB.prepare("UPDATE account_requests SET status='processing',review_key=?,reviewed_at=?,reviewed_by='blockchain-auto' WHERE id=? AND kind='deposit' AND status='pending'").bind(key, now, id),
+    env.DB.prepare("INSERT OR IGNORE INTO request_effects (request_id,user_id,kind,amount,review_key,applied) SELECT r.id,r.user_id,r.kind,r.amount,?,0 FROM account_requests r WHERE r.id=? AND r.kind='deposit' AND r.status='processing' AND r.review_key=? ON CONFLICT(request_id) DO NOTHING").bind(key, id, key),
+    env.DB.prepare("UPDATE wallets SET deposit=deposit+(SELECT amount FROM account_requests WHERE id=? AND review_key=?),total_deposited=total_deposited+(SELECT amount FROM account_requests WHERE id=? AND review_key=?) WHERE user_id=(SELECT user_id FROM account_requests WHERE id=? AND review_key=?) AND EXISTS (SELECT 1 FROM request_effects WHERE request_id=? AND review_key=? AND applied=0)").bind(id,key,id,key,id,key,id,key),
+    env.DB.prepare("UPDATE request_effects SET applied=1 WHERE request_id=? AND review_key=? AND applied=0").bind(id,key),
+    env.DB.prepare("INSERT INTO deposits (user_id,amount,net,date) SELECT user_id,amount,CASE network WHEN 'bep20' THEN 'BNB Smart Chain · BEP20' WHEN 'trc20' THEN 'TRON · TRC20' ELSE network END,reviewed_at FROM account_requests WHERE id=? AND status='processing' AND review_key=? AND kind='deposit' AND EXISTS (SELECT 1 FROM request_effects WHERE request_id=? AND review_key=? AND applied=1)").bind(id,key,id,key),
+    env.DB.prepare("UPDATE account_requests SET status='approved' WHERE id=? AND status='processing' AND review_key=? AND kind='deposit' AND EXISTS (SELECT 1 FROM request_effects WHERE request_id=? AND review_key=? AND applied=1)").bind(id,key,id,key)
+  ]);
+  return !!results[0]?.meta?.changes && !!results[5]?.meta?.changes;
+}
+async function scanPendingDeposits(env, onlyUserId = null, afterId = 0) {
+  const pendingSql = onlyUserId
+    ? "SELECT id,user_id,amount,network,tx_hash FROM account_requests WHERE kind='deposit' AND status='pending' AND tx_hash IS NOT NULL AND user_id=? ORDER BY id ASC LIMIT 100"
+    : "SELECT id,user_id,amount,network,tx_hash FROM account_requests WHERE kind='deposit' AND status='pending' AND tx_hash IS NOT NULL AND id>? ORDER BY id ASC LIMIT 100";
+  const pending = (await (onlyUserId ? env.DB.prepare(pendingSql).bind(onlyUserId) : env.DB.prepare(pendingSql).bind(Math.max(0, Number(afterId) || 0))).all()).results || [];
+  const addressRows = (await env.DB.prepare("SELECT network,address FROM platform_deposit_addresses").all()).results || [];
+  const addresses = Object.fromEntries(addressRows.map(row => [row.network, row.address]));
+  let credited = 0;
+  for (const deposit of pending) {
+    const address = addresses[deposit.network];
+    if (!address) continue;
+    try {
+      if (await verifyUsdtDeposit(env, deposit, address) && await creditVerifiedDeposit(env, deposit.id)) credited++;
+    } catch (error) {
+      console.warn('Deposit verification failed for request ' + deposit.id + ':', error?.message || error);
+    }
+  }
+  return { credited, cursor: pending.length ? Number(pending[pending.length - 1].id) : 0, done: pending.length < 100 };
+}
+
+
 async function getAccountRequests(request, env) {
   const user = await sessionUser(request, env);
   if (!user) return Response.json({ error: "Non autenticato." }, { status: 401 });
+  try { await scanPendingDeposits(env, user.id); } catch (error) { console.warn("Deposit scan failed:", error?.message || error); }
   const rows = (await env.DB.prepare("SELECT id, kind, amount, status, created_at, reviewed_at, network, tx_hash, withdrawal_address FROM account_requests WHERE user_id = ? ORDER BY id DESC").bind(user.id).all()).results;
   return Response.json({ requests: rows });
 }
@@ -1830,7 +1939,21 @@ const kycBlobStore = {
   async put(name, data) { const file=path.basename(String(name)).replace(/[^a-zA-Z0-9_.-]/g,'_'); await fs.mkdir(KYC_STORAGE_DIR,{recursive:true}); await fs.writeFile(path.join(KYC_STORAGE_DIR,file),Buffer.from(data)); return {url:'kyc-private://'+file}; },
   async get(url) { const file=path.basename(String(url).replace(/^kyc-private:\/\//,'')); const bytes=await fs.readFile(path.join(KYC_STORAGE_DIR,file)); return new Response(bytes,{headers:{'Content-Type':'application/octet-stream'}}); }
 };
-const env = { DB: makeD1Adapter(libsql), BLOB: kycBlobStore, TURSO_DB_BOUND: true, RESEND_API_KEY: process.env.RESEND_API_KEY };
+const env = { DB: makeD1Adapter(libsql), BLOB: kycBlobStore, TURSO_DB_BOUND: true, RESEND_API_KEY: process.env.RESEND_API_KEY, BSC_RPC_URL: process.env.BSC_RPC_URL, TRONGRID_API_URL: process.env.TRONGRID_API_URL, TRONGRID_API_KEY: process.env.TRONGRID_API_KEY, DEPOSIT_CONFIRMATIONS: process.env.DEPOSIT_CONFIRMATIONS };
+const depositScanKey = [...crypto.getRandomValues(new Uint8Array(32))].map(value => value.toString(16).padStart(2, '0')).join('');
+let depositScanBusy = false;
+let depositScanCursor = 0;
+const scanDeposits = async () => {
+  if (depositScanBusy) return;
+  depositScanBusy = true;
+  try {
+    const result = await websimWorker.fetch(new Request('http://localhost/api/internal/deposit-scan', { method: 'POST', headers: { 'x-deposit-scan-key': depositScanKey, 'content-type': 'application/json' }, body: JSON.stringify({ after: depositScanCursor }) }), { ...env, DEPOSIT_SCAN_KEY: depositScanKey });
+    const body = await result.json();
+    if (!result.ok) console.error('Background deposit scan failed:', body?.error || result.status);
+    else { depositScanCursor = body.done ? 0 : Number(body.cursor) || 0; if (body.credited) console.log('Automatically credited deposits:', body.credited); }
+  } catch (error) { console.error('Background deposit scan failed:', error); }
+  finally { depositScanBusy = false; }
+};
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
@@ -1923,3 +2046,6 @@ app.listen(port, '0.0.0.0', () => {
   if (databaseUrl.startsWith('file:')) console.warn('Using local SQLite storage. Configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN for durable production storage.');
   if (!ADMIN_USERNAME || !ADMIN_PASSWORD) console.warn('Set ADMIN_USERNAME/ADMIN_USER and ADMIN_PASSWORD/ADMIN_PASS in Render environment variables to enable admin login.');
 });
+const depositScanTimer = setInterval(scanDeposits, 30000);
+depositScanTimer.unref?.();
+setTimeout(scanDeposits, 10000).unref?.();
