@@ -388,7 +388,7 @@ $('logoutBtn').addEventListener('click', () => logout());
 
 
 const ADMIN_VIEW_KEY='nexa_admin_owner_view';
-const adminMode=new URLSearchParams(location.search).get('admin')==='1';
+const adminMode=new URLSearchParams(location.search).get('admin')==='1'||location.pathname.replace(/\/+$/,'').endsWith('/admin');
 function esc(value){return String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 const adminMoney=n=>new Intl.NumberFormat(activeLang==='en'?'en-US':'it-IT',{style:'currency',currency:'USD',maximumFractionDigits:2}).format(Number(n)||0);
 let adminIsOwner=false,adminPermissions=[];
