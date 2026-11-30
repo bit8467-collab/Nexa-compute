@@ -257,11 +257,13 @@ async function accrue(env, userId) {
   return wallet;
 }
 
-function serverDailyYield(server) {
-  const gross = server.daily_percent === null || server.daily_percent === undefined
+function serverGrossDailyYield(server) {
+  return server.daily_percent === null || server.daily_percent === undefined
     ? (COMPUTE_CATALOG.get(server.product_id)?.daily || 0)
     : Math.max(0, Number(server.price || 0)) * Math.max(0, Number(server.daily_percent || 0)) / 100;
-  return Math.max(0, gross - Math.max(0, Number(server.energy_daily_cost || 0)));
+}
+function serverDailyYield(server) {
+  return Math.max(0, serverGrossDailyYield(server) - Math.max(0, Number(server.energy_daily_cost || 0)));
 }
 async function accrueServerEarnings(env, userId) {
   await env.DB.prepare("INSERT OR IGNORE INTO wallets (user_id, deposit, earnings, total_deposited, total_earned, total_withdrawn) VALUES (?,0,0,0,0,0)").bind(userId).run();
@@ -662,7 +664,7 @@ const websimWorker = {
     const tokenUser=await sessionUser(request,env);
     if(tokenUser&&!isProjectOwner(request)) {
       const tokenRole=await operatorRoleForUser(env,tokenUser.id);
-      const allowedOperatorPath=path.startsWith("/api/admin/")||["/api/me","/api/logout","/api/login"].includes(path)||path.startsWith("/api/password-recovery/");
+      const allowedOperatorPath=path.startsWith("/api/admin/")||["/api/me","/api/logout","/api/login","/api/server-yield-settings"].includes(path)||path.startsWith("/api/password-recovery/");
       if(tokenRole.enabled&&!allowedOperatorPath) return Response.json({error:"Questo account operatore può accedere solo al pannello amministratore."},{status:403});
     }
     try {
@@ -721,6 +723,7 @@ const websimWorker = {
       if (method === "POST" && path === "/api/admin/deposit-addresses") return await saveAdminDepositAddresses(request, env);
       if (method === "POST" && path === "/api/admin/review-rental") return await reviewRental(request, env);
       if (method === "GET" && path === "/api/servers") return await getServers(request, env);
+      if (method === "GET" && path === "/api/server-yield-settings") return await getServerYieldSettings(request, env);
       if (method === "POST" && path === "/api/servers/restore") return await restoreUserServer(request, env);
       if (method === "POST" && path === "/api/admin/server-status") return await setServerStatus(request, env);
       if (method === "POST" && path === "/api/admin/server-yield-settings") return await setServerYieldSettings(request, env);
@@ -1359,6 +1362,10 @@ async function buyEquipment(request, env) {
   return Response.json({ ok: true, purchase: { id, product_id: productId, price: product.price, purchased_at: now }, deposit_balance: wallet?.deposit ?? 0 }, { status: 201 });
 }
 
+async function getServerYieldSettings(request, env) {
+  const settings = (await env.DB.prepare("SELECT product_id,daily_percent,energy_daily_cost FROM server_yield_settings ORDER BY product_id").all()).results || [];
+  return Response.json({ settings });
+}
 async function getServers(request, env) {
   const user = await sessionUser(request, env);
   if (!user) return Response.json({ error: "Non autenticato." }, { status: 401 });
@@ -1366,12 +1373,13 @@ async function getServers(request, env) {
   const rows = (await env.DB.prepare("SELECT p.id AS purchase_id,p.product_id,p.price,p.purchased_at,s.status,s.updated_at,s.yield_total,s.active_seconds,s.active_since,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost FROM compute_purchases p JOIN server_instances s ON s.purchase_id=p.id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE p.user_id=? ORDER BY p.purchased_at DESC").bind(user.id).all()).results || [];
   const now = Date.now();
   const servers = rows.map(row => {
+    const grossDailyYield = serverGrossDailyYield(row);
     const dailyYield = serverDailyYield(row);
     const activeSince = row.status === "active" ? Number(row.active_since || row.updated_at) : null;
     const runningSeconds = activeSince ? Math.max(0, (now - activeSince) / 1000) : 0;
     const activeSeconds = Number(row.active_seconds || 0) + runningSeconds;
     const totalYield = Number(row.yield_total || 0) + dailyYield * runningSeconds / 86400;
-    return { ...row, daily_yield: row.status === "active" ? dailyYield : 0, total_yield: totalYield, active_seconds: activeSeconds, maintenance_fee: Math.round(Number(row.price || 0) * 5) / 100 };
+    return { ...row, gross_daily_yield: grossDailyYield, daily_yield: row.status === "active" ? dailyYield : 0, total_yield: totalYield, active_seconds: activeSeconds, maintenance_fee: Math.round(Number(row.price || 0) * 5) / 100 };
   });
   const payments = (await env.DB.prepare("SELECT id, purchase_id, amount, created_at, maintenance_started_at FROM server_maintenance_payments WHERE user_id=? ORDER BY created_at DESC").bind(user.id).all()).results || [];
   return Response.json({ servers, maintenance_payments: payments });
