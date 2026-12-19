@@ -282,7 +282,7 @@ function liveServerMetrics(row, now = Date.now()) {
 }
 async function accrueServerEarnings(env, userId) {
   await env.DB.prepare("INSERT OR IGNORE INTO wallets (user_id, deposit, earnings, total_deposited, total_earned, total_withdrawn) VALUES (?,0,0,0,0,0)").bind(userId).run();
-  const rows = (await env.DB.prepare("SELECT s.purchase_id,s.status,s.updated_at,s.active_since,s.yield_total,s.credited_yield,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost,p.product_id,p.price FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE s.user_id=?").bind(userId).all()).results || [];
+  const rows = (await env.DB.prepare("SELECT s.purchase_id,s.status,s.updated_at,s.active_since,s.yield_total,s.credited_yield,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost,p.product_id,p.price,(SELECT MAX(ec.created_at) FROM earning_credits ec WHERE ec.user_id=s.user_id AND ec.server_purchase_id=s.purchase_id AND ec.earning_type='server') AS last_credit_at FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE s.user_id=?").bind(userId).all()).results || [];
   const now = Date.now();
   for (const row of rows) {
     const daily = serverDailyYield(row);
@@ -290,7 +290,9 @@ async function accrueServerEarnings(env, userId) {
     const total = Number(row.yield_total || 0) + (activeSince ? daily * Math.max(0, now - activeSince) / DAY : 0);
     const credited = Number(row.credited_yield || 0);
     const delta = total - credited;
-    if (delta > 1e-10) {
+    const lastCreditAt = Number(row.last_credit_at || 0);
+    const creditIntervalStart = Math.max(lastCreditAt, activeSince || Number(row.updated_at || now));
+    if (delta >= 0.01 && now - creditIntervalStart >= 60000) {
       await env.DB.batch([
         env.DB.prepare("UPDATE server_instances SET credited_yield=? WHERE purchase_id=? AND credited_yield=?").bind(total, row.purchase_id, credited),
         env.DB.prepare("UPDATE wallets SET earnings=earnings+?, total_earned=total_earned+? WHERE user_id=? AND changes()>0").bind(delta, delta, userId),
@@ -1392,7 +1394,7 @@ async function getServerCredits(request, env) {
   await accrueServerEarnings(env, user.id);
   const [server, rows, sum] = await Promise.all([
     env.DB.prepare("SELECT credited_yield FROM server_instances WHERE purchase_id=? AND user_id=?").bind(purchaseId, user.id).first(),
-    env.DB.prepare("SELECT amount,created_at FROM earning_credits WHERE user_id=? AND earning_type='server' AND server_purchase_id=? ORDER BY created_at DESC LIMIT 100").bind(user.id, purchaseId).all(),
+    env.DB.prepare("SELECT amount,created_at FROM earning_credits WHERE user_id=? AND earning_type='server' AND server_purchase_id=? AND amount>=0.01 ORDER BY created_at DESC LIMIT 100").bind(user.id, purchaseId).all(),
     env.DB.prepare("SELECT COALESCE(SUM(amount),0) AS total FROM earning_credits WHERE user_id=? AND earning_type='server' AND server_purchase_id=?").bind(user.id, purchaseId).first("total")
   ]);
   const creditedTotal = Number(server?.credited_yield || 0);
@@ -1539,7 +1541,7 @@ async function setServerYieldSettings(request, env) {
   const current = await env.DB.prepare("SELECT daily_percent,energy_daily_cost FROM server_yield_settings WHERE product_id=?").bind(productId).first();
   if (current && Math.abs(Number(current.daily_percent)-dailyPercent)<1e-9 && Math.abs(Number(current.energy_daily_cost||0)-energyDailyCost)<1e-9) return Response.json({ ok:true, product_id:productId, daily_percent:dailyPercent, energy_daily_cost:energyDailyCost });
   const now = Date.now();
-  const activeRows = (await env.DB.prepare("SELECT s.purchase_id,s.user_id,s.updated_at,s.active_since,s.yield_total,s.gross_yield_total,s.energy_cost_total,s.active_seconds,s.credited_yield,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost,p.product_id,p.price FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE p.product_id=? AND s.status='active'").bind(productId).all()).results || [];
+  const activeRows = (await env.DB.prepare("SELECT s.purchase_id,s.user_id,s.updated_at,s.active_since,s.yield_total,s.gross_yield_total,s.energy_cost_total,s.active_seconds,s.credited_yield,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost,p.product_id,p.price,(SELECT MAX(ec.created_at) FROM earning_credits ec WHERE ec.user_id=s.user_id AND ec.server_purchase_id=s.purchase_id AND ec.earning_type='server') AS last_credit_at FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE p.product_id=? AND s.status='active'").bind(productId).all()).results || [];
   for (const row of activeRows) {
     const activeSince = Number(row.active_since || row.updated_at || now);
     const elapsedMs = Math.max(0, now - activeSince);
@@ -1549,11 +1551,15 @@ async function setServerYieldSettings(request, env) {
     const credited = Number(row.credited_yield || 0);
     const settledTotal = Math.max(total, credited);
     const delta = Math.max(0, total - credited);
+    const lastCreditAt = Number(row.last_credit_at || 0);
+    const creditIntervalStart = Math.max(lastCreditAt, activeSince);
+    const releaseDelta = delta >= 0.01 && now - creditIntervalStart >= 60000 ? delta : 0;
+    const settledCredited = releaseDelta >= 0.01 ? settledTotal : credited;
     await env.DB.prepare("INSERT OR IGNORE INTO wallets (user_id,deposit,earnings,total_deposited,total_earned,total_withdrawn) VALUES (?,0,0,0,0,0)").bind(row.user_id).run();
     await env.DB.batch([
-      env.DB.prepare("UPDATE server_instances SET yield_total=?,gross_yield_total=?,energy_cost_total=?,active_seconds=active_seconds+?,active_since=?,credited_yield=? WHERE purchase_id=? AND status='active' AND active_since IS ? AND credited_yield=?").bind(settledTotal,grossTotal,energyTotal,elapsedMs/1000,now,settledTotal,row.purchase_id,row.active_since,credited),
-      env.DB.prepare("UPDATE wallets SET earnings=earnings+?,total_earned=total_earned+? WHERE user_id=? AND changes()>0 AND ?>0").bind(delta,delta,row.user_id,delta),
-      env.DB.prepare("INSERT INTO earning_credits (user_id,investment_id,amount,created_at,earning_type,server_purchase_id) SELECT ?,0,?,?,'server',? WHERE changes()>0").bind(row.user_id,delta,now,row.purchase_id)
+      env.DB.prepare("UPDATE server_instances SET yield_total=?,gross_yield_total=?,energy_cost_total=?,active_seconds=active_seconds+?,active_since=?,credited_yield=? WHERE purchase_id=? AND status='active' AND active_since IS ? AND credited_yield=?").bind(settledTotal,grossTotal,energyTotal,elapsedMs/1000,now,settledCredited,row.purchase_id,row.active_since,credited),
+      env.DB.prepare("UPDATE wallets SET earnings=earnings+?,total_earned=total_earned+? WHERE user_id=? AND changes()>0 AND ?>=0.01").bind(releaseDelta,releaseDelta,row.user_id,releaseDelta),
+      env.DB.prepare("INSERT INTO earning_credits (user_id,investment_id,amount,created_at,earning_type,server_purchase_id) SELECT ?,0,?,?,'server',? WHERE changes()>0 AND ?>=0.01").bind(row.user_id,releaseDelta,now,row.purchase_id,releaseDelta)
     ]);
   }
   await env.DB.prepare("INSERT INTO server_yield_settings (product_id,daily_percent,energy_daily_cost,updated_at,updated_by) VALUES (?,?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET daily_percent=excluded.daily_percent,energy_daily_cost=excluded.energy_daily_cost,updated_at=excluded.updated_at,updated_by=excluded.updated_by").bind(productId,dailyPercent,energyDailyCost,now,request.headers.get("x-websim-user-id")).run();
@@ -2183,3 +2189,18 @@ app.listen(port, '0.0.0.0', () => {
 const depositScanTimer = setInterval(scanDeposits, 30000);
 depositScanTimer.unref?.();
 setTimeout(scanDeposits, 10000).unref?.();
+let serverEarningsScanBusy = false;
+const scanServerEarnings = async () => {
+  if (serverEarningsScanBusy) return;
+  serverEarningsScanBusy = true;
+  try {
+    const activeUsers = (await env.DB.prepare("SELECT DISTINCT user_id FROM server_instances WHERE status='active'").all()).results || [];
+    for (const row of activeUsers) await accrueServerEarnings(env, row.user_id);
+  } catch (error) {
+    console.error('Background server earnings scan failed:', error);
+  } finally {
+    serverEarningsScanBusy = false;
+  }
+};
+const serverEarningsTimer = setInterval(scanServerEarnings, 60000);
+serverEarningsTimer.unref?.();
