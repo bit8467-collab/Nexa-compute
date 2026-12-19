@@ -265,6 +265,21 @@ function serverGrossDailyYield(server) {
 function serverDailyYield(server) {
   return Math.max(0, serverGrossDailyYield(server) - Math.max(0, Number(server.energy_daily_cost || 0)));
 }
+function liveServerMetrics(row, now = Date.now()) {
+  const status = row.status || row.server_status || "offline";
+  const activeSince = status === "active" ? Number(row.active_since || row.updated_at || now) : 0;
+  const runningSeconds = activeSince ? Math.max(0, (now - activeSince) / 1000) : 0;
+  const runningDays = runningSeconds / DAY;
+  return {
+    ...row,
+    total_yield: Number(row.yield_total || 0) + serverDailyYield(row) * runningDays,
+    gross_total_yield: Number(row.gross_yield_total || 0) + serverGrossDailyYield(row) * runningDays,
+    energy_cost_total: Number(row.energy_cost_total || 0) + Number(row.energy_daily_cost || 0) * runningDays,
+    active_seconds: Number(row.active_seconds || 0) + runningSeconds,
+    daily_yield: status === "active" ? serverDailyYield(row) : 0,
+    gross_daily_yield: serverGrossDailyYield(row)
+  };
+}
 async function accrueServerEarnings(env, userId) {
   await env.DB.prepare("INSERT OR IGNORE INTO wallets (user_id, deposit, earnings, total_deposited, total_earned, total_withdrawn) VALUES (?,0,0,0,0,0)").bind(userId).run();
   const rows = (await env.DB.prepare("SELECT s.purchase_id,s.status,s.updated_at,s.active_since,s.yield_total,s.credited_yield,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost,p.product_id,p.price FROM server_instances s JOIN compute_purchases p ON p.id=s.purchase_id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE s.user_id=?").bind(userId).all()).results || [];
@@ -1430,18 +1445,7 @@ async function getServers(request, env) {
   await accrueServerEarnings(env, user.id);
   const rows = (await env.DB.prepare("SELECT p.id AS purchase_id,p.product_id,p.price,p.purchased_at,s.status,s.updated_at,s.yield_total,s.active_seconds,s.active_since,s.gross_yield_total,s.energy_cost_total,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost FROM compute_purchases p JOIN server_instances s ON s.purchase_id=p.id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE p.user_id=? ORDER BY p.purchased_at DESC").bind(user.id).all()).results || [];
   const now = Date.now();
-  const servers = rows.map(row => {
-    const grossDailyYield = serverGrossDailyYield(row);
-    const dailyYield = serverDailyYield(row);
-    const activeSince = row.status === "active" ? Number(row.active_since || row.updated_at) : null;
-    const runningSeconds = activeSince ? Math.max(0, (now - activeSince) / 1000) : 0;
-    const activeSeconds = Number(row.active_seconds || 0) + runningSeconds;
-    const runningDays = runningSeconds / DAY;
-    const totalYield = Number(row.yield_total || 0) + dailyYield * runningDays;
-    const grossTotalYield = Number(row.gross_yield_total || 0) + grossDailyYield * runningDays;
-    const energyCostTotal = Number(row.energy_cost_total || 0) + Number(row.energy_daily_cost || 0) * runningDays;
-    return { ...row, gross_daily_yield: grossDailyYield, daily_yield: row.status === "active" ? dailyYield : 0, gross_total_yield: grossTotalYield, energy_cost_total: energyCostTotal, total_yield: totalYield, active_seconds: activeSeconds, maintenance_fee: Math.round(Number(row.price || 0) * 5) / 100 };
-  });
+  const servers = rows.map(row => ({ ...liveServerMetrics(row, now), maintenance_fee: Math.round(Number(row.price || 0) * 5) / 100 }));
   const payments = (await env.DB.prepare("SELECT id, purchase_id, amount, created_at, maintenance_started_at FROM server_maintenance_payments WHERE user_id=? ORDER BY created_at DESC").bind(user.id).all()).results || [];
   return Response.json({ servers, maintenance_payments: payments });
 }
@@ -1899,14 +1903,15 @@ async function adminOverview(request, env) {
     env.DB.prepare("SELECT u.username, i.amount, i.days, i.rate, i.created, i.credited, i.active FROM investments i JOIN users u ON u.id = i.user_id ORDER BY i.created DESC").all(),
     env.DB.prepare("SELECT r.id, u.username, r.product_id, r.status, r.created_at FROM compute_rentals r JOIN users u ON u.id = r.user_id ORDER BY r.created_at DESC").all(),
     env.DB.prepare("SELECT r.id, u.username, r.kind, r.amount, r.status, r.created_at, r.reviewed_at, r.network, r.tx_hash, r.withdrawal_address FROM account_requests r JOIN users u ON u.id = r.user_id ORDER BY r.created_at DESC").all(),
-    env.DB.prepare("SELECT p.id AS purchase_id,p.product_id,p.price,p.purchased_at,u.username,s.status AS server_status FROM compute_purchases p JOIN users u ON u.id=p.user_id JOIN server_instances s ON s.purchase_id=p.id ORDER BY p.purchased_at DESC").all(),
+    env.DB.prepare("SELECT p.id AS purchase_id,p.product_id,p.price,p.purchased_at,u.username,s.status AS server_status,s.updated_at,s.active_since,s.yield_total,s.active_seconds,s.gross_yield_total,s.energy_cost_total,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost,c.daily_percent FROM compute_purchases p JOIN users u ON u.id=p.user_id JOIN server_instances s ON s.purchase_id=p.id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id ORDER BY p.purchased_at DESC").all(),
     env.DB.prepare("SELECT product_id,daily_percent,energy_daily_cost,updated_at,updated_by FROM server_yield_settings ORDER BY product_id").all()
   ]);
+  const livePurchases = (purchases.results || []).map(row => ({ ...liveServerMetrics({ ...row, status: row.server_status }) }));
   if (!adminAccess.owner) {
     const has=permission=>adminAccess.permissions.includes(permission);
-    return Response.json({ summary:has("overview")?summary:null, users:has("users")?users.results:[], deposits:has("deposits")?deposits.results:[], withdrawals:has("withdrawals")?withdrawals.results:[], investments:has("investments")?investments.results:[], rentals:has("compute-requests")?rentals.results:[], accountRequests:(accountRequests.results||[]).filter(row=>has(row.kind==="deposit"?"deposit-requests":"withdrawal-requests")), purchases:has("servers")?purchases.results:[], serverYieldSettings:has("servers")?(serverYieldSettings.results||[]):[] });
+    return Response.json({ summary:has("overview")?summary:null, users:has("users")?users.results:[], deposits:has("deposits")?deposits.results:[], withdrawals:has("withdrawals")?withdrawals.results:[], investments:has("investments")?investments.results:[], rentals:has("compute-requests")?rentals.results:[], accountRequests:(accountRequests.results||[]).filter(row=>has(row.kind==="deposit"?"deposit-requests":"withdrawal-requests")), purchases:has("servers")?livePurchases:[], serverYieldSettings:has("servers")?(serverYieldSettings.results||[]):[] });
   }
-  return Response.json({ summary, users: users.results, deposits: deposits.results, withdrawals: withdrawals.results, investments: investments.results, rentals: rentals.results, accountRequests: accountRequests.results, purchases: purchases.results, serverYieldSettings: serverYieldSettings.results||[] });
+  return Response.json({ summary, users: users.results, deposits: deposits.results, withdrawals: withdrawals.results, investments: investments.results, rentals: rentals.results, accountRequests: accountRequests.results, purchases: livePurchases, serverYieldSettings: serverYieldSettings.results||[] });
 }
 
 
@@ -1918,6 +1923,10 @@ async function adminUserDetails(request, env) {
   if (!id || id.length > 128) return bad("Utente non valido.");
   const user = await env.DB.prepare("SELECT id,username,identifier,invite_code,referred_by,created_at,email_verified FROM users WHERE id=?").bind(id).first();
   if (!user) return Response.json({ error: "Utente non trovato." }, { status: 404 });
+  await accrue(env, id);
+  await accrueServerEarnings(env, id);
+  await accrueReferralNetwork(env, id);
+  await accrueUplineCommissions(env, id);
   const [wallet,settings,verification,investments,deposits,withdrawals,accountRequests,rentals,purchases,earningCredits,referralCommissions,referrals,supportMessages,serverMaintenancePayments,balanceAdjustments] = await Promise.all([
     env.DB.prepare("SELECT deposit,earnings,total_deposited,total_earned,total_withdrawn FROM wallets WHERE user_id=?").bind(id).first(),
     env.DB.prepare("SELECT withdraw_wallets,notifications FROM settings WHERE user_id=?").bind(id).first(),
@@ -1927,7 +1936,7 @@ async function adminUserDetails(request, env) {
     env.DB.prepare("SELECT id,amount,net,date FROM withdrawals WHERE user_id=? ORDER BY date DESC,id DESC").bind(id).all(),
     env.DB.prepare("SELECT id,kind,amount,status,created_at,reviewed_at,network,tx_hash,withdrawal_address FROM account_requests WHERE user_id=? ORDER BY created_at DESC,id DESC").bind(id).all(),
     env.DB.prepare("SELECT id,product_id,status,created_at,reviewed_at FROM compute_rentals WHERE user_id=? ORDER BY created_at DESC,id DESC").bind(id).all(),
-    env.DB.prepare("SELECT p.id AS purchase_id,p.product_id,p.price,p.purchased_at,s.status,s.updated_at,s.updated_by,s.yield_total,s.active_seconds,s.active_since,s.credited_yield,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost FROM compute_purchases p JOIN server_instances s ON s.purchase_id=p.id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE p.user_id=? ORDER BY p.purchased_at DESC").bind(id).all(),
+    env.DB.prepare("SELECT p.id AS purchase_id,p.product_id,p.price,p.purchased_at,s.status,s.updated_at,s.updated_by,s.yield_total,s.active_seconds,s.active_since,s.credited_yield,s.gross_yield_total,s.energy_cost_total,c.daily_percent,COALESCE(c.energy_daily_cost,0) AS energy_daily_cost FROM compute_purchases p JOIN server_instances s ON s.purchase_id=p.id LEFT JOIN server_yield_settings c ON c.product_id=p.product_id WHERE p.user_id=? ORDER BY p.purchased_at DESC").bind(id).all(),
     env.DB.prepare("SELECT id,investment_id,amount,created_at,earning_type,server_purchase_id FROM earning_credits WHERE user_id=? ORDER BY created_at DESC,id DESC").bind(id).all(),
     env.DB.prepare("SELECT id,referrer_id,referred_user_id,source_kind,source_id,amount,applied,created_at FROM referral_commissions WHERE referrer_id=? OR referred_user_id=? ORDER BY created_at DESC,id DESC").bind(id,id).all(),
     env.DB.prepare("SELECT id,username,identifier,created_at FROM users WHERE referred_by=? ORDER BY created_at DESC").bind(id).all(),
@@ -1935,7 +1944,8 @@ async function adminUserDetails(request, env) {
     env.DB.prepare("SELECT id,purchase_id,maintenance_started_at,amount,created_at FROM server_maintenance_payments WHERE user_id=? ORDER BY created_at DESC,id DESC").bind(id).all(),
     env.DB.prepare("SELECT id,field,old_value,new_value,created_at,admin_id FROM admin_balance_adjustments WHERE user_id=? ORDER BY created_at DESC,id DESC").bind(id).all()
   ]);
-  return Response.json({ user, wallet: wallet || { deposit:0,earnings:0,total_deposited:0,total_earned:0,total_withdrawn:0 }, settings: settings || { withdraw_wallets:"{}",notifications:1 }, verification: verification || null, investments:investments.results||[], deposits:deposits.results||[], withdrawals:withdrawals.results||[], accountRequests:accountRequests.results||[], rentals:rentals.results||[], purchases:purchases.results||[], earningCredits:earningCredits.results||[], referralCommissions:referralCommissions.results||[], referrals:referrals.results||[], supportMessages:supportMessages.results||[], serverMaintenancePayments:serverMaintenancePayments.results||[], balanceAdjustments:balanceAdjustments.results||[] });
+  const livePurchases = (purchases.results || []).map(row => ({ ...row, ...liveServerMetrics(row) }));
+  return Response.json({ user, wallet: wallet || { deposit:0,earnings:0,total_deposited:0,total_earned:0,total_withdrawn:0 }, settings: settings || { withdraw_wallets:"{}",notifications:1 }, verification: verification || null, investments:investments.results||[], deposits:deposits.results||[], withdrawals:withdrawals.results||[], accountRequests:accountRequests.results||[], rentals:rentals.results||[], purchases:livePurchases, earningCredits:earningCredits.results||[], referralCommissions:referralCommissions.results||[], referrals:referrals.results||[], supportMessages:supportMessages.results||[], serverMaintenancePayments:serverMaintenancePayments.results||[], balanceAdjustments:balanceAdjustments.results||[] });
 }
 async function adminDeleteUser(request, env) {
   if (!isProjectOwner(request)) return Response.json({error:"Accesso riservato al proprietario del progetto."},{status:403});
